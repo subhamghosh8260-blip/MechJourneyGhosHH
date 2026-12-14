@@ -1,0 +1,12 @@
+{
+  "name": "mechjourney",
+  "version": "1.0.0",
+  "description": "MechJourney — Subham Ghosh B.Tech Mechanical Engineering Academic Portal",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
