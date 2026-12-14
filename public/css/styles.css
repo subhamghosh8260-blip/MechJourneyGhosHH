@@ -1797,3 +1797,204 @@ img {
     height: 460px;
   }
 }
+
+/* ==================== EXTRA RESPONSIVE FIXES (all devices) ==================== */
+/* Prevent grid/flex children from forcing the page wider than the screen */
+.app-main,
+.app-main > *,
+.hero-grid > *,
+.semesters-grid > *,
+.subjects-grid > *,
+.materials-list > * {
+  min-width: 0;
+}
+
+img,
+video,
+iframe,
+canvas,
+svg {
+  max-width: 100%;
+}
+
+/* Notched phones: keep floating UI clear of the home indicator */
+@media (max-width: 1080px) {
+  .mobile-bottom-nav {
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .app-main {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Large phones / small tablets */
+@media (max-width: 767px) {
+  .container {
+    padding: 0 14px;
+  }
+  .topbar-inner {
+    gap: 8px;
+  }
+  .brand {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+  .topbar-actions {
+    flex-shrink: 1;
+    min-width: 0;
+    gap: 6px;
+  }
+  .topbar-actions .btn-sm {
+    padding: 8px 12px;
+    font-size: 0.8rem;
+  }
+  .brand-logo {
+    width: 40px;
+    height: 40px;
+  }
+  /* 16px inputs stop iOS Safari zooming the page on focus */
+  input,
+  select,
+  textarea,
+  .form-control {
+    font-size: 16px;
+  }
+  .modal-backdrop {
+    padding: 8px;
+    align-items: flex-end;
+  }
+  .modal-dialog {
+    max-height: 94vh;
+    max-height: 94dvh;
+  }
+  .modal-header {
+    padding: 14px 16px;
+  }
+  .bento-4,
+  .bento-4.wide {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* Phones */
+@media (max-width: 600px) {
+  /* Admin entry stays reachable from the footer and bottom nav */
+  .topbar-actions a[href="#/admin-login"],
+  .topbar-actions a[href="#/admin"] {
+    display: none;
+  }
+  .topbar-actions .user-pill span:not(.user-avatar) {
+    display: none;
+  }
+  .topbar-actions .user-pill {
+    padding: 4px;
+  }
+  .hero-top {
+    flex-wrap: wrap;
+  }
+  .hero-card {
+    padding: 18px;
+  }
+  .footer-links {
+    gap: 10px 16px;
+  }
+}
+
+/* Very small phones (older iPhone SE, Galaxy Fold) */
+@media (max-width: 360px) {
+  .brand-sub {
+    display: none;
+  }
+  .brand-name {
+    font-size: 1rem;
+  }
+  .mobile-nav-item {
+    font-size: 0.66rem;
+    padding: 7px 2px;
+  }
+  .topbar-actions .btn-sm {
+    padding: 7px 10px;
+  }
+}
+
+/* Short landscape phones: don't let the modal or header eat the screen */
+@media (max-height: 480px) and (orientation: landscape) {
+  .topbar-inner {
+    height: 56px;
+  }
+  .modal-dialog {
+    max-height: 98vh;
+  }
+}
+
+/* Touch devices: no sticky hover lift, comfortable tap targets */
+@media (hover: none) {
+  .semester-card:hover,
+  .subject-card:hover,
+  .bento-card:hover {
+    transform: none;
+  }
+}
+
+/* Admin dashboard: let cards shrink so wide tables scroll inside their own box */
+.admin-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.admin-grid-2 > *,
+.chart-card,
+.chart-canvas-wrap,
+.table-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+.chart-canvas-wrap svg {
+  width: 100%;
+  height: 100%;
+}
+@media (max-width: 1080px) {
+  .admin-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .chart-card {
+    padding: 14px;
+  }
+  .data-table th,
+  .data-table td {
+    padding: 9px 8px;
+  }
+}
+
+/* Tab bars scroll sideways on phones instead of wrapping into a blob */
+@media (max-width: 767px) {
+  .pill-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .pill-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .pill-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}
+
+/* Tiny screens: logo only, so nothing collides in the header */
+@media (max-width: 359px) {
+  .brand-text {
+    display: none;
+  }
+}
+.topbar-actions .btn-sm {
+  flex-shrink: 0;
+}
+.brand-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
