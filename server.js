@@ -125,7 +125,7 @@ function todayKey() {
 function loadDb(rawFromRemote, forceSave) {
   let state = null;
   if (typeof rawFromRemote === "string") {
-    // Database came from Cloudflare R2. If it cannot be parsed we must STOP,
+    // Database came from cloud storage. If it cannot be parsed we must STOP,
     // otherwise we would overwrite the real data with an empty default database.
     state = JSON.parse(rawFromRemote.replace(/^\uFEFF/, ""));
   } else if (fs.existsSync(DB_PATH)) {
@@ -243,7 +243,7 @@ async function flushRemoteDb() {
         lastBackupDay = day;
       }
     } catch (e) {
-      console.error("[R2 DB save failed - will retry]", e.message);
+      console.error("[Cloud DB save failed - will retry]", e.message);
       scheduleRemoteSave(pendingRemoteJson != null ? pendingRemoteJson : json);
     } finally {
       remoteBusy = null;
@@ -252,7 +252,7 @@ async function flushRemoteDb() {
   await remoteBusy;
 }
 
-// ==================== UPLOAD STORAGE (Cloudflare R2 or local disk) ====================
+// ==================== UPLOAD STORAGE (Google Drive or local disk) ====================
 function validRel(rel) {
   const parts = String(rel || "").replace(/\\/g, "/").split("/").filter(Boolean);
   return parts.length > 0 && !parts.some((p) => p === ".." || p === ".");
@@ -290,7 +290,7 @@ async function readUpload(rel) {
 function deleteUpload(rel) {
   if (!rel || !validRel(rel)) return;
   if (storage.enabled) {
-    storage.deleteObject(relToKey(rel)).catch((e) => console.error("[R2 delete failed]", e.message));
+    storage.deleteObject(relToKey(rel)).catch((e) => console.error("[Cloud delete failed]", e.message));
     return;
   }
   const full = localUploadPath(rel);
@@ -1554,13 +1554,13 @@ async function bootstrap() {
     if (buf) {
       raw = buf.toString("utf8");
       lastRemoteJson = raw;
-      console.log("[R2] Database loaded from Cloudflare R2.");
+      console.log(`[Storage] Database loaded from ${storage.name}.`);
     } else {
       forceSave = true;
-      console.log("[R2] No database in R2 yet - creating it (seeded from local file if present).");
+      console.log(`[Storage] No database in ${storage.name} yet - creating it (seeded from local file if present).`);
     }
   } else {
-    console.log("[Storage] R2 not configured - using local disk (data may be lost on Render free plan).");
+    console.log("[Storage] Google Drive not configured (set GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN) - using local disk (data may be lost on Render free plan).");
   }
   dbState = loadDb(raw, forceSave);
   if (storage.enabled) await flushRemoteDb();
