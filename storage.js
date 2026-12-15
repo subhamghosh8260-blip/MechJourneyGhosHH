@@ -1,88 +1,11 @@
 "use strict";
-// Zero-dependency Cloudflare R2 client (S3-compatible API, AWS Signature V4).
-// If the R2_* environment variables are not set, `enabled` is false and the
-// server falls back to the local disk (data/ and uploads/ folders).
+// Zero-dependency Google Drive storage for MechJourney.
+// Set GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET and GDRIVE_REFRESH_TOKEN to turn it on.
+// If they are not set, `enabled` is false and the server falls back to the local
+// disk (data/ and uploads/ folders).
 
 const https = require("https");
 const http = require("http");
-const crypto = require("crypto");
-
-const ACCOUNT_ID = process.env.R2_ACCOUNT_ID || "";
-const ACCESS_KEY = process.env.R2_ACCESS_KEY_ID || "";
-const SECRET_KEY = process.env.R2_SECRET_ACCESS_KEY || "";
-const BUCKET = process.env.R2_BUCKET || "";
-// R2_ENDPOINT is optional (used for local testing). Default is the real R2 endpoint.
-const ENDPOINT = process.env.R2_ENDPOINT || (ACCOUNT_ID ? `https://${ACCOUNT_ID}.r2.cloudflarestorage.com` : "");
-
-const enabled = Boolean(ACCESS_KEY && SECRET_KEY && BUCKET && ENDPOINT);
-
-function sha256Hex(data) {
-  return crypto.createHash("sha256").update(data).digest("hex");
-}
-function hmac(key, data) {
-  return crypto.createHmac("sha256", key).update(data).digest();
-}
-function encodeSegment(s) {
-  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
-}
-function encodeKey(key) {
-  return String(key).split("/").map(encodeSegment).join("/");
-}
-
-// Pure signing function (also used by the self-test against the AWS test vector).
-function signRequest({ method, canonicalUri, query = "", headers, payloadHash, accessKey, secretKey, region, service, amzDate }) {
-  const dateStamp = amzDate.slice(0, 8);
-  const names = Object.keys(headers).map((h) => h.toLowerCase()).sort();
-  const lower = {};
-  for (const k of Object.keys(headers)) lower[k.toLowerCase()] = String(headers[k]).trim();
-  const canonicalHeaders = names.map((n) => `${n}:${lower[n]}\n`).join("");
-  const signedHeaders = names.join(";");
-  const canonicalRequest = [method, canonicalUri, query, canonicalHeaders, signedHeaders, payloadHash].join("\n");
-  const scope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n");
-  const kDate = hmac("AWS4" + secretKey, dateStamp);
-  const kRegion = hmac(kDate, region);
-  const kService = hmac(kRegion, service);
-  const kSigning = hmac(kService, "aws4_request");
-  const signature = crypto.createHmac("sha256", kSigning).update(stringToSign).digest("hex");
-  return {
-    signature,
-    authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
-  };
-}
-
-function request(method, key, body, extraHeaders) {
-  return new Promise((resolve, reject) => {
-    const base = new URL(ENDPOINT);
-    const canonicalUri = "/" + encodeSegment(BUCKET) + (key ? "/" + encodeKey(key) : "");
-    const payload = body || Buffer.alloc(0);
-    const payloadHash = sha256Hex(payload);
-    const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
-    const host = base.host;
-    const signed = { host, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
-    const { authorization } = signRequest({
-      method, canonicalUri, headers: signed, payloadHash,
-      accessKey: ACCESS_KEY, secretKey: SECRET_KEY, region: "auto", service: "s3", amzDate,
-    });
-    const headers = {
-      Host: host,
-      "x-amz-content-sha256": payloadHash,
-      "x-amz-date": amzDate,
-      Authorization: authorization,
-      ...(extraHeaders || {}),
-    };
-    if (method === "PUT" || method === "POST") headers["Content-Length"] = payload.length;
-    const lib = base.protocol === "http:" ? http : https;
-    const req = lib.request({
-      protocol: base.protocol, hostname: base.hostname, port: base.port || (base.protocol === "http:" ? 80 : 443),
-      method, path: canonicalUri, headers,
-    }, resolve);
-    req.on("error", reject);
-    req.setTimeout(120000, () => req.destroy(new Error("R2 request timed out")));
-    if (method === "PUT" || method === "POST") req.write(payload);
-    req.end();
-  });
-}
 
 function readAll(res) {
   return new Promise((resolve, reject) => {
@@ -93,46 +16,214 @@ function readAll(res) {
   });
 }
 
-async function putObject(key, buffer, contentType) {
-  const res = await request("PUT", key, buffer, { "Content-Type": contentType || "application/octet-stream" });
+// ==================== GOOGLE DRIVE STORAGE (OAuth refresh token) ====================
+// Files are stored flat inside one folder (default "MechJourney-Storage") that the
+// app creates itself in the owner's Drive. The file NAME is the full storage key,
+// e.g. "uploads/sem-3/sub_x/mat_y_notes.pdf" or "db/mechjourney_db.json".
+const GD_CLIENT_ID = process.env.GDRIVE_CLIENT_ID || "";
+const GD_CLIENT_SECRET = process.env.GDRIVE_CLIENT_SECRET || "";
+const GD_REFRESH_TOKEN = process.env.GDRIVE_REFRESH_TOKEN || "";
+const GD_FOLDER_NAME = process.env.GDRIVE_FOLDER_NAME || "MechJourney-Storage";
+const GD_API = (process.env.GDRIVE_API_BASE || "https://www.googleapis.com").replace(/\/+$/, "");
+const GD_TOKEN_URL = process.env.GDRIVE_TOKEN_URL || "https://oauth2.googleapis.com/token";
+const gdEnabled = Boolean(GD_CLIENT_ID && GD_CLIENT_SECRET && GD_REFRESH_TOKEN);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function rawRequest(urlStr, method, headers, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const lib = u.protocol === "http:" ? http : https;
+    const h = { ...headers };
+    if (body != null) h["Content-Length"] = Buffer.byteLength(body);
+    const req = lib.request({
+      protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === "http:" ? 80 : 443),
+      method, path: u.pathname + u.search, headers: h,
+    }, resolve);
+    req.on("error", reject);
+    req.setTimeout(120000, () => req.destroy(new Error("Google request timed out")));
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
+let gdToken = null;
+let gdTokenExp = 0;
+let gdTokenPromise = null;
+
+function gdAccessToken(force) {
+  if (!force && gdToken && Date.now() < gdTokenExp - 60000) return Promise.resolve(gdToken);
+  if (gdTokenPromise) return gdTokenPromise;
+  gdTokenPromise = (async () => {
+    try {
+      const body = new URLSearchParams({
+        client_id: GD_CLIENT_ID, client_secret: GD_CLIENT_SECRET,
+        refresh_token: GD_REFRESH_TOKEN, grant_type: "refresh_token",
+      }).toString();
+      const res = await rawRequest(GD_TOKEN_URL, "POST", { "Content-Type": "application/x-www-form-urlencoded" }, body);
+      const text = (await readAll(res)).toString("utf8");
+      if (res.statusCode !== 200) throw new Error(`Google login (token refresh) failed: ${res.statusCode} ${text.slice(0, 300)}`);
+      const j = JSON.parse(text);
+      gdToken = j.access_token;
+      gdTokenExp = Date.now() + (Number(j.expires_in) || 3600) * 1000;
+      return gdToken;
+    } finally {
+      gdTokenPromise = null;
+    }
+  })();
+  return gdTokenPromise;
+}
+
+// Authorized request with automatic token refresh (on 401) and retries (429 / 5xx / network).
+async function gdRequest(url, method, headers, body) {
+  let attempt = 0;
+  let refreshed = false;
+  for (;;) {
+    const token = await gdAccessToken(false);
+    let res;
+    try {
+      res = await rawRequest(url, method, { ...(headers || {}), Authorization: "Bearer " + token }, body);
+    } catch (e) {
+      if (++attempt < 4) { await sleep(400 * 2 ** attempt); continue; }
+      throw e;
+    }
+    if (res.statusCode === 401 && !refreshed) {
+      await readAll(res);
+      refreshed = true;
+      await gdAccessToken(true);
+      continue;
+    }
+    if ([429, 500, 502, 503, 504].includes(res.statusCode) && ++attempt < 4) {
+      await readAll(res);
+      await sleep(400 * 2 ** attempt);
+      continue;
+    }
+    return res;
+  }
+}
+
+async function gdJson(url, method, headers, body, what) {
+  const res = await gdRequest(url, method, headers, body);
   const text = (await readAll(res)).toString("utf8");
-  if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`R2 PUT ${key} failed: ${res.statusCode} ${text.slice(0, 300)}`);
+  if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`Google Drive ${what} failed: ${res.statusCode} ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : {};
 }
 
-// Returns null if the object does not exist; throws on any other error.
-async function getBuffer(key) {
-  const res = await request("GET", key);
-  if (res.statusCode === 404) { await readAll(res); return null; }
-  const data = await readAll(res);
-  if (res.statusCode !== 200) throw new Error(`R2 GET ${key} failed: ${res.statusCode} ${data.toString("utf8").slice(0, 300)}`);
-  return data;
+function gdEsc(s) {
+  return String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
-// Returns { size, stream } or null if missing. Caller must consume/destroy the stream.
-async function getStream(key) {
-  const res = await request("GET", key);
-  if (res.statusCode === 404) { await readAll(res); return null; }
+async function gdList(q, orderBy) {
+  const qs = new URLSearchParams({ q, fields: "files(id,name,modifiedTime,size)", orderBy, pageSize: "10", spaces: "drive" });
+  const j = await gdJson(`${GD_API}/drive/v3/files?${qs}`, "GET", {}, null, "search");
+  return Array.isArray(j.files) ? j.files : [];
+}
+
+let gdFolderId = null;
+let gdFolderPromise = null;
+function gdFolder() {
+  if (gdFolderId) return Promise.resolve(gdFolderId);
+  if (gdFolderPromise) return gdFolderPromise;
+  gdFolderPromise = (async () => {
+    try {
+      const q = `mimeType = 'application/vnd.google-apps.folder' and name = '${gdEsc(GD_FOLDER_NAME)}' and trashed = false`;
+      const found = await gdList(q, "createdTime");
+      if (found.length) {
+        gdFolderId = found[0].id;
+      } else {
+        const made = await gdJson(`${GD_API}/drive/v3/files?fields=id`, "POST",
+          { "Content-Type": "application/json; charset=UTF-8" },
+          JSON.stringify({ name: GD_FOLDER_NAME, mimeType: "application/vnd.google-apps.folder" }), "create folder");
+        gdFolderId = made.id;
+      }
+      return gdFolderId;
+    } finally {
+      gdFolderPromise = null;
+    }
+  })();
+  return gdFolderPromise;
+}
+
+const gdIds = new Map(); // storage key -> Drive file id (cache)
+
+async function gdFindId(key) {
+  if (gdIds.has(key)) return gdIds.get(key);
+  const folder = await gdFolder();
+  const q = `name = '${gdEsc(key)}' and '${folder}' in parents and trashed = false`;
+  const files = await gdList(q, "modifiedTime desc");
+  const id = files.length ? files[0].id : null;
+  if (id) gdIds.set(key, id);
+  return id;
+}
+
+async function gdPut(key, buffer, contentType, isRetry) {
+  const folder = await gdFolder();
+  const id = await gdFindId(key);
+  const mime = contentType || "application/octet-stream";
+  const initUrl = id
+    ? `${GD_API}/upload/drive/v3/files/${encodeURIComponent(id)}?uploadType=resumable&fields=id`
+    : `${GD_API}/upload/drive/v3/files?uploadType=resumable&fields=id`;
+  const meta = id ? {} : { name: key, parents: [folder], mimeType: mime };
+  const init = await gdRequest(initUrl, id ? "PATCH" : "POST", {
+    "Content-Type": "application/json; charset=UTF-8",
+    "X-Upload-Content-Type": mime,
+    "X-Upload-Content-Length": buffer.length,
+  }, JSON.stringify(meta));
+  const initText = (await readAll(init)).toString("utf8");
+  if (id && init.statusCode === 404 && !isRetry) { // file was deleted from Drive by hand: create it again
+    gdIds.delete(key);
+    return gdPut(key, buffer, contentType, true);
+  }
+  if (init.statusCode !== 200 || !init.headers.location) {
+    throw new Error(`Google Drive upload start failed for ${key}: ${init.statusCode} ${initText.slice(0, 300)}`);
+  }
+  const up = await gdRequest(init.headers.location, "PUT", { "Content-Type": mime }, buffer);
+  const upText = (await readAll(up)).toString("utf8");
+  if (up.statusCode !== 200 && up.statusCode !== 201) {
+    throw new Error(`Google Drive upload failed for ${key}: ${up.statusCode} ${upText.slice(0, 300)}`);
+  }
+  try { const j = JSON.parse(upText); if (j.id) gdIds.set(key, j.id); } catch {}
+}
+
+async function gdOpen(key) {
+  const id = await gdFindId(key);
+  if (!id) return null;
+  const res = await gdRequest(`${GD_API}/drive/v3/files/${encodeURIComponent(id)}?alt=media`, "GET", {}, null);
+  if (res.statusCode === 404) { await readAll(res); gdIds.delete(key); return null; }
   if (res.statusCode !== 200) {
     const t = (await readAll(res)).toString("utf8");
-    throw new Error(`R2 GET ${key} failed: ${res.statusCode} ${t.slice(0, 300)}`);
+    throw new Error(`Google Drive download failed for ${key}: ${res.statusCode} ${t.slice(0, 300)}`);
   }
-  return { size: Number(res.headers["content-length"] || 0), stream: res };
+  return res;
 }
 
-async function deleteObject(key) {
-  const res = await request("DELETE", key);
+async function gdGetBuffer(key) {
+  const res = await gdOpen(key);
+  return res ? readAll(res) : null;
+}
+
+async function gdGetStream(key) {
+  const res = await gdOpen(key);
+  return res ? { size: Number(res.headers["content-length"] || 0), stream: res } : null;
+}
+
+async function gdDelete(key) {
+  const id = await gdFindId(key);
+  if (!id) return;
+  const res = await gdRequest(`${GD_API}/drive/v3/files/${encodeURIComponent(id)}`, "DELETE", {}, null);
   await readAll(res);
-  if (res.statusCode !== 204 && res.statusCode !== 200 && res.statusCode !== 404) {
-    throw new Error(`R2 DELETE ${key} failed: ${res.statusCode}`);
-  }
+  gdIds.delete(key);
+  if (![200, 204, 404].includes(res.statusCode)) throw new Error(`Google Drive delete failed for ${key}: ${res.statusCode}`);
 }
 
-async function exists(key) {
-  const res = await request("HEAD", key);
-  await readAll(res);
-  if (res.statusCode === 404) return false;
-  if (res.statusCode === 200) return true;
-  throw new Error(`R2 HEAD ${key} failed: ${res.statusCode}`);
+async function gdExists(key) {
+  return Boolean(await gdFindId(key));
 }
 
-module.exports = { enabled, putObject, getBuffer, getStream, deleteObject, exists, signRequest };
+const gdrive = {
+  name: "Google Drive", enabled: gdEnabled,
+  putObject: (key, buf, ct) => gdPut(key, buf, ct, false),
+  getBuffer: gdGetBuffer, getStream: gdGetStream, deleteObject: gdDelete, exists: gdExists,
+};
+
+module.exports = gdrive;
