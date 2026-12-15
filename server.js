@@ -6,6 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const net = require("net");
 const tls = require("tls");
+const storage = require("./storage");
 
 const PORT = Number(process.env.PORT || process.env.MECHJOURNEY_PORT || 8080);
 const ROOT_DIR = __dirname;
@@ -13,6 +14,7 @@ const PUBLIC_DIR = path.join(ROOT_DIR, "public");
 const DATA_DIR = process.env.MECHJOURNEY_DATA_DIR || path.join(ROOT_DIR, "data");
 const UPLOADS_DIR = process.env.MECHJOURNEY_UPLOADS_DIR || path.join(ROOT_DIR, "uploads");
 const DB_PATH = path.join(DATA_DIR, "mechjourney_db.json");
+const DB_KEY = "db/mechjourney_db.json";
 
 const USER_COOKIE = "mj_user_session";
 const ADMIN_COOKIE = "mj_admin_session";
@@ -120,9 +122,13 @@ function todayKey() {
 }
 
 // ==================== DATABASE ====================
-function loadDb() {
+function loadDb(rawFromRemote, forceSave) {
   let state = null;
-  if (fs.existsSync(DB_PATH)) {
+  if (typeof rawFromRemote === "string") {
+    // Database came from Cloudflare R2. If it cannot be parsed we must STOP,
+    // otherwise we would overwrite the real data with an empty default database.
+    state = JSON.parse(rawFromRemote.replace(/^\uFEFF/, ""));
+  } else if (fs.existsSync(DB_PATH)) {
     try {
       const raw = fs.readFileSync(DB_PATH, "utf8").replace(/^\uFEFF/, "");
       if (raw.trim()) state = JSON.parse(raw);
@@ -189,17 +195,109 @@ function loadDb() {
     }
   }
   state.Semesters.sort((a, b) => a.Id - b.Id);
-  if (changed || !fs.existsSync(DB_PATH)) saveDb(state);
+  if (changed || forceSave || (!storage.enabled && !fs.existsSync(DB_PATH))) saveDb(state);
   return state;
 }
 
+let pendingRemoteJson = null;
+let remoteTimer = null;
+let remoteBusy = null;
+let lastRemoteJson = null;
+let lastBackupDay = "";
+
 function saveDb(state) {
+  const json = JSON.stringify(state);
   const tmp = DB_PATH + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
-  fs.renameSync(tmp, DB_PATH);
+  try {
+    fs.writeFileSync(tmp, json, "utf8");
+    fs.renameSync(tmp, DB_PATH);
+  } catch (e) {
+    if (!storage.enabled) throw e;
+    console.error("[Local DB cache write failed]", e.message);
+  }
+  if (storage.enabled) scheduleRemoteSave(json);
 }
 
-const dbState = loadDb();
+function scheduleRemoteSave(json) {
+  pendingRemoteJson = json;
+  if (remoteTimer) return;
+  remoteTimer = setTimeout(() => {
+    remoteTimer = null;
+    flushRemoteDb().catch(() => {});
+  }, 3000);
+}
+
+async function flushRemoteDb() {
+  if (remoteTimer) { clearTimeout(remoteTimer); remoteTimer = null; }
+  while (remoteBusy) { try { await remoteBusy; } catch {} }
+  if (pendingRemoteJson == null || pendingRemoteJson === lastRemoteJson) { pendingRemoteJson = null; return; }
+  const json = pendingRemoteJson;
+  pendingRemoteJson = null;
+  remoteBusy = (async () => {
+    try {
+      await storage.putObject(DB_KEY, Buffer.from(json, "utf8"), "application/json");
+      lastRemoteJson = json;
+      const day = todayKey();
+      if (day !== lastBackupDay) {
+        await storage.putObject(`db-backup/mechjourney_db_${day}.json`, Buffer.from(json, "utf8"), "application/json");
+        lastBackupDay = day;
+      }
+    } catch (e) {
+      console.error("[R2 DB save failed - will retry]", e.message);
+      scheduleRemoteSave(pendingRemoteJson != null ? pendingRemoteJson : json);
+    } finally {
+      remoteBusy = null;
+    }
+  })();
+  await remoteBusy;
+}
+
+// ==================== UPLOAD STORAGE (Cloudflare R2 or local disk) ====================
+function validRel(rel) {
+  const parts = String(rel || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length > 0 && !parts.some((p) => p === ".." || p === ".");
+}
+function relToKey(rel) {
+  return "uploads/" + String(rel).replace(/\\/g, "/").replace(/^\/+/, "");
+}
+function localUploadPath(rel) {
+  const root = path.resolve(UPLOADS_DIR);
+  const full = path.resolve(root, String(rel).replace(/\\/g, "/"));
+  return full.startsWith(root + path.sep) ? full : null;
+}
+async function storeUpload(rel, buffer, contentType) {
+  if (!validRel(rel)) throw new Error("Invalid upload path.");
+  if (storage.enabled) { await storage.putObject(relToKey(rel), buffer, contentType); return; }
+  const full = localUploadPath(rel);
+  if (!full) throw new Error("Invalid upload path.");
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, buffer);
+}
+async function openUpload(rel) {
+  if (!validRel(rel)) return null;
+  if (storage.enabled) return storage.getStream(relToKey(rel));
+  const full = localUploadPath(rel);
+  if (!full || !fs.existsSync(full) || fs.statSync(full).isDirectory()) return null;
+  return { size: fs.statSync(full).size, stream: fs.createReadStream(full) };
+}
+async function readUpload(rel) {
+  if (!validRel(rel)) return null;
+  if (storage.enabled) return storage.getBuffer(relToKey(rel));
+  const full = localUploadPath(rel);
+  if (!full || !fs.existsSync(full) || fs.statSync(full).isDirectory()) return null;
+  return fs.readFileSync(full);
+}
+function deleteUpload(rel) {
+  if (!rel || !validRel(rel)) return;
+  if (storage.enabled) {
+    storage.deleteObject(relToKey(rel)).catch((e) => console.error("[R2 delete failed]", e.message));
+    return;
+  }
+  const full = localUploadPath(rel);
+  if (full) { try { fs.unlinkSync(full); } catch {} }
+}
+
+let dbState = null; // filled in by bootstrap() before the server starts listening
 
 // ==================== ZERO-DEP SMTP CLIENT ====================
 function getEffectiveSmtp() {
@@ -815,19 +913,21 @@ const server = http.createServer(async (req, res) => {
       if (!mat || !mat.StoredRelativePath) return sendJson(res, 404, { error: "PDF file not found." });
       mat.ViewCount = (mat.ViewCount || 0) + 1;
       saveDb(dbState);
-      const fullPath = path.resolve(UPLOADS_DIR, mat.StoredRelativePath.replace(/\\/g, "/"));
-      const uploadsRoot = path.resolve(UPLOADS_DIR);
-      if ((!fullPath.startsWith(uploadsRoot + path.sep) && fullPath !== uploadsRoot) || !fs.existsSync(fullPath)) {
-        return sendJson(res, 404, { error: "PDF missing on disk." });
+      let pdfFile;
+      try { pdfFile = await openUpload(mat.StoredRelativePath); }
+      catch (e) {
+        console.error("[Storage read error]", e.message);
+        return sendJson(res, 502, { error: "File storage is temporarily unavailable. Please try again." });
       }
+      if (!pdfFile) return sendJson(res, 404, { error: "PDF missing on disk." });
       const dl = urlObj.searchParams.get("download") === "1";
-      const stat = fs.statSync(fullPath);
-      res.writeHead(200, {
+      const pdfHeaders = {
         "Content-Type": "application/pdf",
-        "Content-Length": stat.size,
         "Content-Disposition": `${dl ? "attachment" : "inline"}; filename="${sanitizeFileName(mat.FileName || mat.Title)}"`,
-      });
-      const fileStream = fs.createReadStream(fullPath);
+      };
+      if (pdfFile.size) pdfHeaders["Content-Length"] = pdfFile.size;
+      res.writeHead(200, pdfHeaders);
+      const fileStream = pdfFile.stream;
       fileStream.on("error", () => {
         if (!res.headersSent) sendJson(res, 500, { error: "Failed to read PDF." });
         else res.destroy();
@@ -909,13 +1009,13 @@ const server = http.createServer(async (req, res) => {
       const msg = dbState.ChatMessages.find((x) => x.Id === m[1]);
       if (!msg || msg.MessageType !== "voice" || !msg.AudioRelativePath) return sendJson(res, 404, { error: "Voice message not found." });
       if (!aSess && (!uSess || uSess.AccountId !== msg.UserId)) return sendJson(res, 403, { error: "Access denied." });
-      const fullPath = path.resolve(UPLOADS_DIR, msg.AudioRelativePath.replace(/\\/g, "/"));
-      const uploadsRoot = path.resolve(UPLOADS_DIR);
-      if ((!fullPath.startsWith(uploadsRoot + path.sep) && fullPath !== uploadsRoot) || !fs.existsSync(fullPath)) {
-        return sendJson(res, 404, { error: "Audio missing." });
+      let bytes;
+      try { bytes = await readUpload(msg.AudioRelativePath); }
+      catch (e) {
+        console.error("[Storage read error]", e.message);
+        return sendJson(res, 502, { error: "File storage is temporarily unavailable. Please try again." });
       }
-
-      const bytes = fs.readFileSync(fullPath);
+      if (!bytes) return sendJson(res, 404, { error: "Audio missing." });
       const total = bytes.length;
       const mime = msg.AudioMimeType || "audio/webm";
       const range = req.headers.range;
@@ -1211,7 +1311,7 @@ const server = http.createServer(async (req, res) => {
         if (method === "DELETE") {
           dbState.Materials = dbState.Materials.filter((x) => {
             if (x.SubjectId === sub.Id && x.StoredRelativePath) {
-              try { fs.unlinkSync(path.resolve(UPLOADS_DIR, x.StoredRelativePath.replace(/\\/g, "/"))); } catch {}
+              deleteUpload(x.StoredRelativePath);
               return false;
             }
             return x.SubjectId !== sub.Id;
@@ -1238,9 +1338,12 @@ const server = http.createServer(async (req, res) => {
         const matId = "mat_" + crypto.randomBytes(6).toString("hex");
         const safeName = sanitizeFileName(up.fileName);
         const relDir = path.join(`sem-${sub.SemesterId}`, sub.Id);
-        fs.mkdirSync(path.join(UPLOADS_DIR, relDir), { recursive: true });
         const relPath = path.join(relDir, `${matId}_${safeName}`);
-        fs.writeFileSync(path.join(UPLOADS_DIR, relPath), up.data);
+        try { await storeUpload(relPath, up.data, "application/pdf"); }
+        catch (e) {
+          console.error("[Storage write error]", e.message);
+          return sendJson(res, 502, { error: "Could not save the PDF to storage. Please try again." });
+        }
 
         const mat = { Id: matId, SemesterId: sub.SemesterId, SubjectId: sub.Id, Category: category, Title: title, Description: (fields.description || "").trim(), Tag: (fields.tag || "").trim(), FileName: safeName, StoredRelativePath: relPath, FileSizeBytes: up.data.length, ViewCount: 0, CreatedAt: nowIso(), UpdatedAt: nowIso() };
         dbState.Materials.push(mat);
@@ -1281,7 +1384,7 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { material: formatMaterialDto(mat, true) });
         }
         if (method === "DELETE") {
-          if (mat.StoredRelativePath) try { fs.unlinkSync(path.resolve(UPLOADS_DIR, mat.StoredRelativePath.replace(/\\/g, "/"))); } catch {}
+          if (mat.StoredRelativePath) deleteUpload(mat.StoredRelativePath);
           dbState.Materials = dbState.Materials.filter((x) => x.Id !== mat.Id);
           saveDb(dbState);
           return sendJson(res, 200, { ok: true });
@@ -1401,9 +1504,12 @@ async function handleVoiceUpload(req, res, uid, userName, userEmail, senderRole,
   const duration = Number(fields.duration || 0);
   const msgId = "msg_" + crypto.randomBytes(6).toString("hex");
   const relDir = path.join("chat-voice", uid);
-  fs.mkdirSync(path.join(UPLOADS_DIR, relDir), { recursive: true });
   const relPath = path.join(relDir, msgId + ext);
-  fs.writeFileSync(path.join(UPLOADS_DIR, relPath), audio.data);
+  try { await storeUpload(relPath, audio.data, ct); }
+  catch (e) {
+    console.error("[Storage write error]", e.message);
+    return sendJson(res, 502, { error: "Could not save the voice message. Please try again." });
+  }
 
   const msg = {
     Id: msgId, UserId: uid, UserName: userName, UserEmail: userEmail, SenderRole: senderRole, MessageType: "voice",
@@ -1437,6 +1543,41 @@ function serveStatic(reqPath, res) {
 }
 
 server.requestTimeout = 10 * 60 * 1000;
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`MechJourney Node.js Server listening on port ${PORT}`);
+
+async function bootstrap() {
+  let raw = null;
+  let forceSave = false;
+  if (storage.enabled) {
+    // Any error here (wrong keys, network) throws and stops the server, so we
+    // never start with an empty database and overwrite the real one.
+    const buf = await storage.getBuffer(DB_KEY);
+    if (buf) {
+      raw = buf.toString("utf8");
+      lastRemoteJson = raw;
+      console.log("[R2] Database loaded from Cloudflare R2.");
+    } else {
+      forceSave = true;
+      console.log("[R2] No database in R2 yet - creating it (seeded from local file if present).");
+    }
+  } else {
+    console.log("[Storage] R2 not configured - using local disk (data may be lost on Render free plan).");
+  }
+  dbState = loadDb(raw, forceSave);
+  if (storage.enabled) await flushRemoteDb();
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`MechJourney Node.js Server listening on port ${PORT}`);
+  });
+}
+
+async function shutdown(sig) {
+  console.log(`[${sig}] shutting down - saving database...`);
+  try { if (storage.enabled && dbState) await flushRemoteDb(); } catch (e) { console.error(e.message); }
+  process.exit(0);
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+bootstrap().catch((e) => {
+  console.error("[Startup failed]", e.message);
+  process.exit(1);
 });
